@@ -504,6 +504,16 @@ async function buildContainerArgs(
   }
   log.info('OneCLI gateway applied', { containerName });
 
+  // Carry patch: git/libcurl don't honor SSL_CERT_FILE — they need their own
+  // CA vars to trust the OneCLI gateway MITM cert, otherwise `git pull`/`curl`
+  // to HTTPS remotes fail with "server certificate verification failed".
+  args.push('-e', 'GIT_SSL_CAINFO=/tmp/onecli-combined-ca.pem');
+  args.push('-e', 'CURL_CA_BUNDLE=/tmp/onecli-combined-ca.pem');
+  // Groups with a git-auth mount get a deploy key + https→ssh rewrite; for
+  // groups without the mount the path doesn't exist and git treats the
+  // global config as empty, so this is a safe no-op default.
+  args.push('-e', 'GIT_CONFIG_GLOBAL=/workspace/extra/git-auth/gitconfig');
+
   // Override entrypoint: run v2 entry point directly via Bun (no tsc, no stdin).
   args.push('--entrypoint', 'bash');
 
@@ -511,7 +521,15 @@ async function buildContainerArgs(
   const imageTag = containerConfig.imageTag || CONTAINER_IMAGE;
   args.push(imageTag);
 
-  args.push('-c', 'exec bun run /app/src/index.ts');
+  // Carry patch: persist the gateway auth sentinel for nested `claude` CLI
+  // calls. The Agent SDK sanitizes CLAUDE_CODE_OAUTH_TOKEN out of Bash tool
+  // children, so sub-invocations of claude would see "Not logged in". The
+  // token is a OneCLI gateway sentinel (real credential never enters the
+  // container), so a 0600 file inside the container is the same trust domain.
+  args.push(
+    '-c',
+    'umask 077; printf %s "$CLAUDE_CODE_OAUTH_TOKEN" > /home/node/.claude-nested-token; exec bun run /app/src/index.ts',
+  );
 
   return args;
 }

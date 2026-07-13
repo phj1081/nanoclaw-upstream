@@ -485,3 +485,4 @@ export class ClaudeProvider implements AgentProvider {
 }
 
 registerProvider('claude', (opts) => new ClaudeProvider(opts));
+registerProvider('gpt-proxy', (opts) => new ClaudeProvider(opts));
