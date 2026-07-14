@@ -422,6 +422,14 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         return;
       }
 
+      // EYEJOKER carry: delete op for ephemeral host-side messages (typing
+      // module's progress placeholder). Chat SDK adapters all implement
+      // deleteMessage; failures propagate to the caller's catch.
+      if (content.operation === 'delete' && content.messageId) {
+        await adapter.deleteMessage(tid, content.messageId as string);
+        return;
+      }
+
       if (content.operation === 'reaction' && content.messageId && content.emoji) {
         await adapter.addReaction(tid, content.messageId as string, content.emoji as string);
         return;
