@@ -9,6 +9,10 @@ describe('createProvider', () => {
     expect(createProvider('claude')).toBeInstanceOf(ClaudeProvider);
   });
 
+  it('returns ClaudeProvider for the unified cliproxy provider', () => {
+    expect(createProvider('cliproxy')).toBeInstanceOf(ClaudeProvider);
+  });
+
   it('returns MockProvider for mock', () => {
     expect(createProvider('mock')).toBeInstanceOf(MockProvider);
   });

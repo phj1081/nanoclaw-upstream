@@ -8,6 +8,7 @@ import { appendActivity, appendToolLog, clearContainerToolInFlight, setContainer
 import { TIMEZONE, formatLocalStamp } from '../timezone.js';
 import { registerProvider } from './provider-registry.js';
 import type { AgentProvider, AgentQuery, McpServerConfig, ProviderEvent, ProviderOptions, QueryInput } from './types.js';
+import { UNIFIED_SUBAGENTS } from './unified-subagents.js';
 
 function log(msg: string): void {
   console.error(`[claude-provider] ${msg}`);
@@ -400,6 +401,7 @@ export class ClaudeProvider implements AgentProvider {
   private additionalDirectories?: string[];
   private model?: string;
   private effort?: string;
+  private configuredSubagents?: typeof UNIFIED_SUBAGENTS;
 
   constructor(options: ProviderOptions = {}) {
     this.assistantName = options.assistantName;
@@ -407,10 +409,16 @@ export class ClaudeProvider implements AgentProvider {
     this.additionalDirectories = options.additionalDirectories;
     this.model = options.model;
     this.effort = options.effort;
+    this.configuredSubagents =
+      options.env?.NANOCLAW_UNIFIED_MODEL_ROUTER === '1' ? UNIFIED_SUBAGENTS : undefined;
     this.env = {
       ...(options.env ?? {}),
       CLAUDE_CODE_AUTO_COMPACT_WINDOW,
     };
+  }
+
+  getConfiguredSubagents(): typeof UNIFIED_SUBAGENTS | undefined {
+    return this.configuredSubagents;
   }
 
   isSessionInvalid(err: unknown): boolean {
@@ -479,6 +487,7 @@ export class ClaudeProvider implements AgentProvider {
         permissionMode: 'bypassPermissions',
         allowDangerouslySkipPermissions: true,
         settingSources: ['project', 'user', 'local'],
+        agents: this.configuredSubagents,
         mcpServers: this.mcpServers,
         hooks: {
           PreToolUse: [{ hooks: [preToolUseHook] }],
@@ -679,4 +688,5 @@ export class ClaudeProvider implements AgentProvider {
 }
 
 registerProvider('claude', (opts) => new ClaudeProvider(opts));
+registerProvider('cliproxy', (opts) => new ClaudeProvider(opts));
 registerProvider('gpt-proxy', (opts) => new ClaudeProvider(opts));
