@@ -4,7 +4,7 @@ import path from 'path';
 
 import { query as sdkQuery, type HookCallback, type PreCompactHookInput } from '@anthropic-ai/claude-agent-sdk';
 
-import { clearContainerToolInFlight, setContainerToolInFlight } from '../db/connection.js';
+import { appendToolLog, clearContainerToolInFlight, setContainerToolInFlight } from '../db/connection.js';
 import { TIMEZONE, formatLocalStamp } from '../timezone.js';
 import { registerProvider } from './provider-registry.js';
 import type { AgentProvider, AgentQuery, McpServerConfig, ProviderEvent, ProviderOptions, QueryInput } from './types.js';
@@ -183,8 +183,56 @@ const preToolUseHook: HookCallback = async (input) => {
   } catch (err) {
     log(`PreToolUse: failed to record container_state: ${err instanceof Error ? err.message : String(err)}`);
   }
+  // EYEJOKER carry: short, sanitized activity detail for the live progress
+  // message. Only safe display fragments — never full commands or contents.
+  try {
+    appendToolLog(toolName, toolLogDetail(toolName, i.tool_input));
+  } catch (err) {
+    log(`PreToolUse: failed to append tool_log: ${err instanceof Error ? err.message : String(err)}`);
+  }
   return { continue: true };
 };
+
+/**
+ * EYEJOKER carry: derive a short human-readable detail for the tool-activity
+ * log. Deliberately conservative: basenames for file tools, first word for
+ * Bash, truncated query/description for search/subagent tools.
+ */
+function toolLogDetail(toolName: string, input: Record<string, unknown> | undefined): string | null {
+  if (!input) return null;
+  const first = (s: unknown, n = 40): string | null =>
+    typeof s === 'string' && s.trim() ? s.trim().slice(0, n) : null;
+  const base = (s: unknown): string | null => (typeof s === 'string' && s ? (s.split('/').pop() ?? null) : null);
+  switch (toolName) {
+    case 'Bash': {
+      const cmd = typeof input.command === 'string' ? input.command.trim() : '';
+      if (!cmd) return null;
+      const words = cmd.split(/\s+/);
+      // command word + subcommand when it looks like `git push`, `pnpm build` …
+      const head = words.slice(0, 2).join(' ');
+      return first(head, 30);
+    }
+    case 'Read':
+    case 'Write':
+    case 'Edit':
+      return base(input.file_path);
+    case 'Glob':
+    case 'Grep':
+      return first(input.pattern, 30);
+    case 'WebSearch':
+      return first(input.query, 40);
+    case 'WebFetch':
+      try {
+        return typeof input.url === 'string' ? new URL(input.url).hostname : null;
+      } catch {
+        return null;
+      }
+    case 'Task':
+      return first(input.description, 40);
+    default:
+      return null;
+  }
+}
 
 /** Clear in-flight tool on PostToolUse / PostToolUseFailure. */
 const postToolUseHook: HookCallback = async () => {

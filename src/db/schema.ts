@@ -271,4 +271,14 @@ CREATE TABLE IF NOT EXISTS container_state (
   tool_started_at          TEXT,
   updated_at               TEXT NOT NULL
 );
+
+-- EYEJOKER carry: rolling tool-activity log written by the container's
+-- PreToolUse hook (tool name + short sanitized detail). Host typing module
+-- reads the tail to render the old-EJClaw style live progress message.
+CREATE TABLE IF NOT EXISTS tool_log (
+  seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+  tool       TEXT NOT NULL,
+  detail     TEXT,
+  started_at TEXT NOT NULL
+);
 `;

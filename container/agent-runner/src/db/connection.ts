@@ -112,6 +112,16 @@ export function getOutboundDb(): Database {
         updated_at               TEXT NOT NULL
       );
     `);
+    // EYEJOKER carry: rolling tool-activity log for the host-side live
+    // progress message (old-EJClaw UX). Forward-compat for older DBs.
+    _outbound.exec(`
+      CREATE TABLE IF NOT EXISTS tool_log (
+        seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+        tool       TEXT NOT NULL,
+        detail     TEXT,
+        started_at TEXT NOT NULL
+      );
+    `);
   }
   return _outbound;
 }
@@ -134,6 +144,21 @@ export function setContainerToolInFlight(tool: string, declaredTimeoutMs: number
          updated_at = excluded.updated_at`,
     )
     .run(tool, declaredTimeoutMs, now, now);
+}
+
+/**
+ * EYEJOKER carry: append one row to the rolling tool-activity log. `detail`
+ * is a short, pre-sanitized human label (e.g. a basename or command word) —
+ * never raw tool input. Trimmed to the latest 50 rows to bound growth.
+ */
+export function appendToolLog(tool: string, detail: string | null): void {
+  const db = getOutboundDb();
+  db.prepare(`INSERT INTO tool_log (tool, detail, started_at) VALUES (?, ?, ?)`).run(
+    tool,
+    detail,
+    new Date().toISOString(),
+  );
+  db.prepare(`DELETE FROM tool_log WHERE seq <= (SELECT MAX(seq) FROM tool_log) - 50`).run();
 }
 
 /** Clear the in-flight tool — called on PostToolUse / PostToolUseFailure. */

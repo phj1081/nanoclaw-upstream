@@ -20,17 +20,18 @@
 import fs from 'fs';
 
 import { heartbeatPath, openOutboundDb } from '../../session-manager.js';
-import { getContainerState } from '../../db/session-db.js';
+import { getContainerState, getToolLogTail } from '../../db/session-db.js';
 
 const TYPING_REFRESH_MS = 4000;
 /**
  * EYEJOKER carry: after this long of continuous work without a user-facing
- * delivery, post a visible progress message ("⏳ 작업 중 — N분 · 도구") and
- * keep editing it. Deleted when the real answer arrives. Ported from old
- * EJClaw message-turn-controller progress UX.
+ * delivery, post a visible progress message and keep editing it — old-EJClaw
+ * message-turn-controller UX: elapsed time at ~5s granularity plus a
+ * Claude-Code-style tree of recent tool activity. Deleted when the real
+ * answer arrives.
  */
-const PROGRESS_AFTER_MS = 60_000;
-const PROGRESS_EDIT_MS = 30_000;
+const PROGRESS_AFTER_MS = 30_000;
+const PROGRESS_EDIT_MS = 5_000;
 /**
  * Grace window from startTypingRefresh: fire typing unconditionally
  * for this long regardless of heartbeat state. Covers container
@@ -80,6 +81,7 @@ interface TypingTarget {
   progressMsgId: string | null;
   progressLastEditAt: number;
   progressPosting: boolean;
+  progressLastBody?: string;
 }
 
 let adapter: TypingAdapter | null = null;
@@ -178,14 +180,55 @@ function toolLabelKo(tool: string | null | undefined): string {
     WebFetch: '웹 조회',
     Task: '서브에이전트',
   };
-  const name = KO[tool] ?? (tool.startsWith('mcp__') ? 'MCP 도구' : tool);
-  return ` · ${name}`;
+  return KO[tool] ?? (tool.startsWith('mcp__') ? 'MCP 도구' : tool);
 }
 
+/** Old-EJClaw formatElapsedKorean, at ~5s granularity below the minute. */
+function formatElapsedKorean(ms: number): string {
+  const totalSeconds = Math.floor(ms / 1000 / 5) * 5;
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const parts: string[] = [];
+  if (hours > 0) parts.push(`${hours}시간`);
+  if (minutes > 0) parts.push(`${minutes}분`);
+  if (seconds > 0 || parts.length === 0) parts.push(`${seconds}초`);
+  return parts.join(' ');
+}
+
+/**
+ * Old-EJClaw composeProgressBody: header line with elapsed time, then a
+ * Claude-Code-style activity tree of the most recent tool calls (├/└),
+ * current one marked. detail comes pre-sanitized from the container hook.
+ */
 function progressBody(entry: TypingTarget, sessionId: string): string {
-  const mins = Math.max(1, Math.round((Date.now() - entry.startedAt) / 60_000));
+  const elapsed = formatElapsedKorean(Date.now() - entry.startedAt);
   const inFlight = toolInFlight(entry.agentGroupId, sessionId);
-  return `⏳ 작업 중 — ${mins}분 경과${toolLabelKo(inFlight?.tool)}`;
+  const lines = [`⏳ **작업 중** — ${elapsed}`];
+  try {
+    const outDb = openOutboundDb(entry.agentGroupId, sessionId);
+    try {
+      // Only activity from this stretch of work — drop rows older than startedAt.
+      const tail = getToolLogTail(outDb, 8).filter((r) => Date.parse(r.started_at) >= entry.startedAt - 2000);
+      const recent = tail.slice(-3);
+      for (let i = 0; i < recent.length; i++) {
+        const r = recent[i];
+        const isLast = i === recent.length - 1;
+        const label = toolLabelKo(r.tool);
+        const detail = r.detail ? ` \`${r.detail}\`` : '';
+        const marker = isLast && inFlight ? ' ←' : '';
+        lines.push(`${isLast ? '└' : '├'} ${label}${detail}${marker}`);
+      }
+    } finally {
+      outDb.close();
+    }
+  } catch {
+    // No tool log — header only.
+  }
+  if (lines.length === 1 && inFlight) {
+    lines.push(`└ ${toolLabelKo(inFlight.tool)} ←`);
+  }
+  return lines.join('\n');
 }
 
 function tickProgress(sessionId: string, entry: TypingTarget): void {
@@ -193,12 +236,12 @@ function tickProgress(sessionId: string, entry: TypingTarget): void {
   const now = Date.now();
   if (now - entry.startedAt < PROGRESS_AFTER_MS) return;
 
-  const send = (operation: 'post' | 'edit') => {
+  const send = (operation: 'post' | 'edit', body: string) => {
     entry.progressPosting = true;
     const content =
       operation === 'edit'
-        ? JSON.stringify({ operation: 'edit', messageId: entry.progressMsgId, text: progressBody(entry, sessionId) })
-        : JSON.stringify({ text: progressBody(entry, sessionId) });
+        ? JSON.stringify({ operation: 'edit', messageId: entry.progressMsgId, text: body })
+        : JSON.stringify({ text: body });
     adapter!.deliver!(
       entry.channelType,
       entry.platformId,
@@ -211,6 +254,7 @@ function tickProgress(sessionId: string, entry: TypingTarget): void {
       .then((msgId) => {
         if (operation === 'post' && msgId) entry.progressMsgId = msgId;
         entry.progressLastEditAt = Date.now();
+        entry.progressLastBody = body;
       })
       .catch(() => {
         // Editing a deleted message / adapter hiccup: stop trying this turn.
@@ -223,9 +267,12 @@ function tickProgress(sessionId: string, entry: TypingTarget): void {
   };
 
   if (!entry.progressMsgId) {
-    send('post');
+    send('post', progressBody(entry, sessionId));
   } else if (entry.progressMsgId !== 'failed' && now - entry.progressLastEditAt >= PROGRESS_EDIT_MS) {
-    send('edit');
+    // Skip no-op edits: with 5s ticks the body is often unchanged (same
+    // elapsed bucket, same tool) — don't burn platform rate limit on those.
+    const body = progressBody(entry, sessionId);
+    if (body !== entry.progressLastBody) send('edit', body);
   }
 }
 
@@ -358,6 +405,7 @@ export function pauseTypingRefreshAfterDelivery(sessionId: string): void {
   clearProgress(sessionId, entry);
   entry.startedAt = Date.now();
   entry.progressLastEditAt = 0;
+  entry.progressLastBody = undefined;
 }
 
 export function stopTypingRefresh(sessionId: string): void {
