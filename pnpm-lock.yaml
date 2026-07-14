@@ -6,7 +6,7 @@ settings:
 
 patchedDependencies:
   '@chat-adapter/discord@4.29.0':
-    hash: 26bcbcadf2e5139da1559966c675b4b5fa33ca7daa5fe968a29918bb5728fbdd
+    hash: 37c6c06d51db511540b010ef86c692a1aecd27209770e5a1c1cafd09d2d28969
     path: patches/@chat-adapter__discord@4.29.0.patch
 
 importers:
@@ -15,7 +15,7 @@ importers:
     dependencies:
       '@chat-adapter/discord':
         specifier: 4.29.0
-        version: 4.29.0(patch_hash=26bcbcadf2e5139da1559966c675b4b5fa33ca7daa5fe968a29918bb5728fbdd)
+        version: 4.29.0(patch_hash=37c6c06d51db511540b010ef86c692a1aecd27209770e5a1c1cafd09d2d28969)
       '@clack/core':
         specifier: ^1.2.0
         version: 1.2.0
@@ -1611,7 +1611,7 @@ packages:
 
 snapshots:
 
-  '@chat-adapter/discord@4.29.0(patch_hash=26bcbcadf2e5139da1559966c675b4b5fa33ca7daa5fe968a29918bb5728fbdd)':
+  '@chat-adapter/discord@4.29.0(patch_hash=37c6c06d51db511540b010ef86c692a1aecd27209770e5a1c1cafd09d2d28969)':
     dependencies:
       '@chat-adapter/shared': 4.29.0
       chat: 4.29.0

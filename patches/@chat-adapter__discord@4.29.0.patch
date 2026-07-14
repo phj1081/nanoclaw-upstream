@@ -1,7 +1,25 @@
 diff --git a/dist/index.js b/dist/index.js
-index e4f6fe07808ab3c9858fda724c36f7aef5084502..f042af2f9aadc413d2192564b13da9de6db64d05 100644
+index e4f6fe07808ab3c9858fda724c36f7aef5084502..6bef69461cbe78372c21865db4b3948bdc38006d 100644
 --- a/dist/index.js
 +++ b/dist/index.js
+@@ -276,7 +276,7 @@ var DiscordFormatConverter = class extends BaseFormatConverter {
+    * @name → <@name>
+    */
+   convertMentionsToDiscord(text) {
+-    return text.replace(/@(\w+)/g, "<@$1>");
++    return text.replace(/(?<!<)@(\w+)/g, "<@$1>");
+   }
+   /**
+    * Override renderPostable to convert @mentions in plain strings.
+@@ -322,7 +322,7 @@ var DiscordFormatConverter = class extends BaseFormatConverter {
+       return getNodeChildren(node).map((child) => this.nodeToDiscordMarkdown(child)).join("");
+     }
+     if (isTextNode(node)) {
+-      return node.value.replace(/@(\w+)/g, "<@$1>");
++      return node.value.replace(/(?<!<)@(\w+)/g, "<@$1>");
+     }
+     if (isStrongNode(node)) {
+       const content = getNodeChildren(node).map((child) => this.nodeToDiscordMarkdown(child)).join("");
 @@ -346,6 +346,9 @@ ${node.value}
      }
      if (isLinkNode(node)) {
