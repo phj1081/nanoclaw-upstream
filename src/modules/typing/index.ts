@@ -20,7 +20,13 @@
 import fs from 'fs';
 
 import { heartbeatPath, openOutboundDb } from '../../session-manager.js';
-import { getContainerState, getToolLogTail } from '../../db/session-db.js';
+import {
+  getActivityTail,
+  getContainerState,
+  getProcessingClaims,
+  getToolLogTail,
+  type ActivityRow,
+} from '../../db/session-db.js';
 
 const TYPING_REFRESH_MS = 4000;
 /**
@@ -167,6 +173,31 @@ function toolInFlight(agentGroupId: string, sessionId: string): ToolInFlight | n
   }
 }
 
+/**
+ * EYEJOKER carry: an unfinished processing_ack claim means the container is
+ * mid-turn (thinking between tool calls leaves both the heartbeat and
+ * container_state quiet). Bounded by age so a crashed container's orphan
+ * claim can't keep typing alive forever — host-sweep clears those anyway.
+ */
+const CLAIM_FRESH_MS = 30 * 60_000;
+function turnActive(agentGroupId: string, sessionId: string): boolean {
+  try {
+    const outDb = openOutboundDb(agentGroupId, sessionId);
+    try {
+      const claims = getProcessingClaims(outDb);
+      const now = Date.now();
+      return claims.some((c) => {
+        const t = Date.parse(c.status_changed);
+        return !Number.isNaN(t) && now - t < CLAIM_FRESH_MS;
+      });
+    } finally {
+      outDb.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
 function toolLabelKo(tool: string | null | undefined): string {
   if (!tool) return '';
   const KO: Record<string, string> = {
@@ -179,6 +210,7 @@ function toolLabelKo(tool: string | null | undefined): string {
     WebSearch: '웹 검색',
     WebFetch: '웹 조회',
     Task: '서브에이전트',
+    Agent: '서브에이전트',
   };
   return KO[tool] ?? (tool.startsWith('mcp__') ? 'MCP 도구' : tool);
 }
@@ -197,33 +229,84 @@ function formatElapsedKorean(ms: number): string {
 }
 
 /**
- * Old-EJClaw composeProgressBody: header line with elapsed time, then a
- * Claude-Code-style activity tree of the most recent tool calls (├/└),
- * current one marked. detail comes pre-sanitized from the container hook.
+ * Old-EJClaw composeProgressBody, ported to the activity_log source:
+ *  - single track: header + ├/└ tree of recent activity (tools + text
+ *    previews), current tool marked ←
+ *  - multi subagent: one line per running/finished subagent (🔄/✅) with
+ *    its latest activity, like the old SubagentTrack rendering
  */
 function progressBody(entry: TypingTarget, sessionId: string): string {
   const elapsed = formatElapsedKorean(Date.now() - entry.startedAt);
   const inFlight = toolInFlight(entry.agentGroupId, sessionId);
-  const lines = [`⏳ **작업 중** — ${elapsed}`];
+  const header = `⏳ **작업 중** — ${elapsed}`;
+
+  let rows: ActivityRow[] = [];
+  let legacyTools: ReturnType<typeof getToolLogTail> = [];
   try {
     const outDb = openOutboundDb(entry.agentGroupId, sessionId);
     try {
-      // Only activity from this stretch of work — drop rows older than startedAt.
-      const tail = getToolLogTail(outDb, 8).filter((r) => Date.parse(r.started_at) >= entry.startedAt - 2000);
-      const recent = tail.slice(-3);
-      for (let i = 0; i < recent.length; i++) {
-        const r = recent[i];
-        const isLast = i === recent.length - 1;
-        const label = toolLabelKo(r.tool);
-        const detail = r.detail ? ` \`${r.detail}\`` : '';
-        const marker = isLast && inFlight ? ' ←' : '';
-        lines.push(`${isLast ? '└' : '├'} ${label}${detail}${marker}`);
+      const since = entry.startedAt - 2000;
+      rows = getActivityTail(outDb, 60).filter((r) => Date.parse(r.started_at) >= since);
+      if (rows.length === 0) {
+        // Older container image without activity_log — fall back to tool_log.
+        legacyTools = getToolLogTail(outDb, 8).filter((r) => Date.parse(r.started_at) >= since);
       }
     } finally {
       outDb.close();
     }
   } catch {
-    // No tool log — header only.
+    // No DB yet — header only.
+  }
+
+  const fmt = (r: { kind?: string; tool: string | null; detail: string | null }): string => {
+    if (r.kind === 'text') return `💬 ${r.detail ?? ''}`;
+    const label = toolLabelKo(r.tool);
+    return r.detail ? `${label} \`${r.detail}\`` : label;
+  };
+
+  // ── Subagent tracks (old SubagentTrack map) ──
+  const subagents = new Map<string, { label: string; done: boolean; last: string | null }>();
+  const mainRows: ActivityRow[] = [];
+  for (const r of rows) {
+    if (r.kind === 'agent_start') {
+      subagents.set(r.agent_id, { label: r.detail || '작업 중...', done: false, last: null });
+    } else if (r.kind === 'agent_done') {
+      const t = subagents.get(r.agent_id);
+      if (t) {
+        t.done = true;
+        t.last = null;
+      }
+    } else if (r.agent_id !== 'main') {
+      const t = subagents.get(r.agent_id) ?? { label: '작업 중...', done: false, last: null };
+      t.last = fmt(r);
+      subagents.set(r.agent_id, t);
+    } else {
+      mainRows.push(r);
+    }
+  }
+
+  if (subagents.size > 1) {
+    const lines = [header];
+    for (const [, t] of subagents) {
+      const icon = t.done ? '✅' : '🔄';
+      lines.push(t.last && !t.done ? `${icon} ${t.label} · ${t.last}` : `${icon} ${t.label}`);
+    }
+    return lines.join('\n');
+  }
+
+  // ── Single track: main + (optional) lone subagent inline ──
+  const treeSource: Array<{ kind?: string; tool: string | null; detail: string | null }> =
+    rows.length > 0 ? mainRows : legacyTools;
+  if (subagents.size === 1) {
+    const [, t] = [...subagents.entries()][0];
+    treeSource.push({ kind: 'tool', tool: 'Task', detail: t.done ? `${t.label} ✅` : t.label });
+  }
+  const recent = treeSource.slice(-4);
+  const lines = [header];
+  for (let i = 0; i < recent.length; i++) {
+    const isLast = i === recent.length - 1;
+    const marker = isLast && inFlight ? ' ←' : '';
+    lines.push(`${isLast ? '└' : '├'} ${fmt(recent[i])}${marker}`);
   }
   if (lines.length === 1 && inFlight) {
     lines.push(`└ ${toolLabelKo(inFlight.tool)} ←`);
@@ -355,12 +438,14 @@ export function startTypingRefresh(
 
     const withinGrace = Date.now() - entry.startedAt < TYPING_GRACE_MS;
     // EYEJOKER carry: heartbeat goes stale during long blocking tool calls
-    // (poll-loop can't touch it mid-SDK-call) — container_state's tool-in-
-    // flight record covers that gap so typing + progress survive long Bash.
+    // and during model thinking between tools — container_state (tool in
+    // flight) and processing_ack (turn claimed, mid-turn) cover those gaps
+    // so typing + progress survive the whole turn.
     if (
       withinGrace ||
       isHeartbeatFresh(entry.agentGroupId, sessionId) ||
-      toolInFlight(entry.agentGroupId, sessionId) !== null
+      toolInFlight(entry.agentGroupId, sessionId) !== null ||
+      turnActive(entry.agentGroupId, sessionId)
     ) {
       triggerTyping(entry.channelType, entry.platformId, entry.threadId, entry.instance).catch(() => {});
       tickProgress(sessionId, entry); // EYEJOKER carry

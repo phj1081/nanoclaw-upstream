@@ -122,6 +122,21 @@ export function getOutboundDb(): Database {
         started_at TEXT NOT NULL
       );
     `);
+    // EYEJOKER carry v2: full activity log (tools + intermediate text +
+    // subagent lifecycle), written from the SDK message stream with
+    // parent_tool_use_id attribution — the same source the old EJClaw
+    // message-turn-controller consumed. Supersedes tool_log (kept above
+    // for forward-compat with already-open host readers).
+    _outbound.exec(`
+      CREATE TABLE IF NOT EXISTS activity_log (
+        seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind       TEXT NOT NULL,
+        agent_id   TEXT NOT NULL DEFAULT 'main',
+        tool       TEXT,
+        detail     TEXT,
+        started_at TEXT NOT NULL
+      );
+    `);
   }
   return _outbound;
 }
@@ -159,6 +174,24 @@ export function appendToolLog(tool: string, detail: string | null): void {
     new Date().toISOString(),
   );
   db.prepare(`DELETE FROM tool_log WHERE seq <= (SELECT MAX(seq) FROM tool_log) - 50`).run();
+}
+
+/**
+ * EYEJOKER carry v2: append one row to the full activity log.
+ * kind: 'tool' | 'text' | 'agent_start' | 'agent_done'
+ * agentId: 'main' for the root agent, or the Task tool_use id for a subagent.
+ * detail is pre-sanitized/short. Trimmed to the latest 100 rows.
+ */
+export function appendActivity(kind: string, agentId: string, tool: string | null, detail: string | null): void {
+  const db = getOutboundDb();
+  db.prepare(`INSERT INTO activity_log (kind, agent_id, tool, detail, started_at) VALUES (?, ?, ?, ?, ?)`).run(
+    kind,
+    agentId,
+    tool,
+    detail,
+    new Date().toISOString(),
+  );
+  db.prepare(`DELETE FROM activity_log WHERE seq <= (SELECT MAX(seq) FROM activity_log) - 100`).run();
 }
 
 /** Clear the in-flight tool — called on PostToolUse / PostToolUseFailure. */
