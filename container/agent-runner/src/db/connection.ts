@@ -137,6 +137,17 @@ export function getOutboundDb(): Database {
         started_at TEXT NOT NULL
       );
     `);
+    // EYEJOKER carry v3 (model visibility): single-row current-model state so
+    // the host progress renderer can show which model the main agent is on
+    // (survives activity_log's rolling trim). Display-only.
+    _outbound.exec(`
+      CREATE TABLE IF NOT EXISTS model_state (
+        id         INTEGER PRIMARY KEY CHECK (id = 1),
+        model      TEXT NOT NULL,
+        note       TEXT,
+        updated_at TEXT NOT NULL
+      );
+    `);
   }
   return _outbound;
 }
@@ -192,6 +203,23 @@ export function appendActivity(kind: string, agentId: string, tool: string | nul
     new Date().toISOString(),
   );
   db.prepare(`DELETE FROM activity_log WHERE seq <= (SELECT MAX(seq) FROM activity_log) - 100`).run();
+}
+
+/**
+ * EYEJOKER carry v3: record the model the main agent is currently running on.
+ * `note` carries a transition label ("fable-5 → sonnet-4-5") or null for the
+ * initial set. Single row — the host reads it for the progress header.
+ */
+export function setModelState(model: string, note: string | null): void {
+  getOutboundDb()
+    .prepare(
+      `INSERT INTO model_state (id, model, note, updated_at) VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         model = excluded.model,
+         note = excluded.note,
+         updated_at = excluded.updated_at`,
+    )
+    .run(model, note, new Date().toISOString());
 }
 
 /** Clear the in-flight tool — called on PostToolUse / PostToolUseFailure. */

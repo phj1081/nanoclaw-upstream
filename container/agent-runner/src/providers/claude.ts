@@ -4,7 +4,7 @@ import path from 'path';
 
 import { query as sdkQuery, type HookCallback, type PreCompactHookInput } from '@anthropic-ai/claude-agent-sdk';
 
-import { appendActivity, appendToolLog, clearContainerToolInFlight, setContainerToolInFlight } from '../db/connection.js';
+import { appendActivity, appendToolLog, clearContainerToolInFlight, setContainerToolInFlight, setModelState } from '../db/connection.js';
 import { TIMEZONE, formatLocalStamp } from '../timezone.js';
 import { registerProvider } from './provider-registry.js';
 import type { AgentProvider, AgentQuery, McpServerConfig, ProviderEvent, ProviderOptions, QueryInput } from './types.js';
@@ -230,6 +230,12 @@ function toolLogDetail(toolName: string, input: Record<string, unknown> | undefi
     case 'Task':
       return first(input.description, 40);
     default:
+      // MCP tools (mcp__<server>__<tool>): the host renders "MCP <server>"
+      // as the label — record the tool name as the detail.
+      if (toolName.startsWith('mcp__')) {
+        const parts = toolName.split('__');
+        return parts.length >= 3 ? first(parts.slice(2).join('__'), 40) : null;
+      }
       return null;
   }
 }
@@ -490,15 +496,46 @@ export class ClaudeProvider implements AgentProvider {
     // Task tool_use ids identify subagents; assistant messages carry
     // parent_tool_use_id so subagent activity is attributed to its track.
     const knownTaskIds = new Set<string>();
-    function recordActivity(message: unknown): void {
+    // EYEJOKER carry v3 (model visibility): track the model per agent track.
+    // init gives the session's primary model; each assistant message carries
+    // message.model, so silent overload-fallback (fallbackModel option) is
+    // detected by drift, and refusal-fallback arrives as an explicit system
+    // event (handled in translateEvents). Returns user-facing notices for
+    // transitions so the poll-loop can surface them at turn end.
+    let mainModel: string | null = null;
+    const subagentModels = new Map<string, string>();
+    function recordActivity(message: unknown): string | null {
+      let notice: string | null = null;
       const m = message as {
         type?: string;
         parent_tool_use_id?: string | null;
-        message?: { content?: unknown };
+        message?: { content?: unknown; model?: string };
       };
       const blocks = Array.isArray(m.message?.content) ? (m.message.content as Array<Record<string, unknown>>) : [];
       if (m.type === 'assistant') {
         const agentId = m.parent_tool_use_id ?? 'main';
+        // Model tracking: detect silent overload-fallback by drift between
+        // the init model and the model actually answering. Subagents get
+        // their model recorded once (shown on their track); main-agent drift
+        // is a transition worth surfacing.
+        const msgModel = typeof m.message?.model === 'string' ? m.message.model : null;
+        if (msgModel) {
+          if (agentId === 'main') {
+            if (mainModel && msgModel !== mainModel) {
+              const label = `${shortModel(mainModel)} → ${shortModel(msgModel)}`;
+              appendActivity('model_change', 'main', null, label);
+              setModelState(msgModel, label);
+              notice = `⚠️ 모델 전환: ${label} (과부하/폴백)`;
+              mainModel = msgModel;
+            } else if (!mainModel) {
+              mainModel = msgModel;
+              setModelState(msgModel, null);
+            }
+          } else if (!subagentModels.has(agentId)) {
+            subagentModels.set(agentId, msgModel);
+            appendActivity('agent_model', agentId, null, shortModel(msgModel));
+          }
+        }
         for (const block of blocks) {
           if (block.type === 'text' && typeof block.text === 'string') {
             let t = block.text.trim();
@@ -538,6 +575,12 @@ export class ClaudeProvider implements AgentProvider {
           }
         }
       }
+      return notice;
+    }
+
+    /** "claude-fable-5" → "fable-5", "claude-sonnet-4-5-20250929" → "sonnet-4-5". */
+    function shortModel(model: string): string {
+      return model.replace(/^claude-/, '').replace(/-\d{8}$/, '');
     }
 
     async function* translateEvents(): AsyncGenerator<ProviderEvent> {
@@ -550,13 +593,55 @@ export class ClaudeProvider implements AgentProvider {
         yield { type: 'activity' };
 
         try {
-          recordActivity(message);
+          const notice = recordActivity(message);
+          if (notice) yield { type: 'notice', text: notice };
         } catch {
           // activity_log is display-only — never let it break the stream.
         }
 
         if (message.type === 'system' && message.subtype === 'init') {
+          // EYEJOKER carry (model visibility): the init frame carries the
+          // session's primary model — seed tracking before any assistant
+          // message arrives.
+          const initModel = (message as { model?: string }).model;
+          if (typeof initModel === 'string' && initModel) {
+            mainModel = initModel;
+            try {
+              setModelState(initModel, null);
+            } catch {
+              // display-only
+            }
+          }
           yield { type: 'init', continuation: message.session_id };
+        } else if (
+          message.type === 'system' &&
+          (message as { subtype?: string }).subtype === 'model_refusal_fallback'
+        ) {
+          // EYEJOKER carry (model visibility): explicit refusal-fallback —
+          // the SDK swapped models mid-turn. Structured, so surface it with
+          // its direction (retry/revert/sticky) rather than waiting for
+          // model drift on the next assistant frame.
+          const f = message as { original_model?: string; fallback_model?: string; direction?: string };
+          if (f.original_model && f.fallback_model) {
+            const label = `${shortModel(f.original_model)} → ${shortModel(f.fallback_model)}`;
+            try {
+              appendActivity('model_change', 'main', null, label);
+              setModelState(f.fallback_model, label);
+            } catch {
+              // display-only
+            }
+            mainModel = f.fallback_model;
+            yield { type: 'notice', text: `⚠️ 모델 전환: ${label} (refusal${f.direction ? `/${f.direction}` : ''})` };
+          }
+        } else if (
+          message.type === 'system' &&
+          (message as { subtype?: string }).subtype === 'model_refusal_no_fallback'
+        ) {
+          const f = message as { original_model?: string };
+          yield {
+            type: 'notice',
+            text: `⚠️ ${f.original_model ? shortModel(f.original_model) : '모델'} refusal — 폴백 모델 없음, 턴이 에러로 끝날 수 있음`,
+          };
         } else if (message.type === 'result') {
           // `result` text exists only on subtype:"success"; error subtypes
           // (e.g. a non-retryable 403 billing_error) carry their message in

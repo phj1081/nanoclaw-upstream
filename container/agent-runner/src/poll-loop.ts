@@ -372,6 +372,10 @@ export async function processQuery(
   let pollInFlight = false;
   let endedForCommand = false;
   let corruptionStreak = 0;
+  // EYEJOKER carry (turn-loss fix): follow-up rows pushed into the active
+  // query stay 'processing' until the next result event acks them. See the
+  // push site below for rationale.
+  const pushedFollowUpIds: string[] = [];
   const pollHandle = setInterval(() => {
     if (done || pollInFlight || endedForCommand) return;
     pollInFlight = true;
@@ -440,7 +444,15 @@ export async function processQuery(
         taskBlockNudged = false;
         query.push(prompt);
         archivePrompts.push(prompt);
-        markCompleted(keptIds);
+        // EYEJOKER carry (turn-loss fix): do NOT ack completed at push time.
+        // A push only queues the prompt into the SDK stream — if the
+        // container dies mid-turn (host recycle, absolute ceiling, OOM),
+        // rows already acked 'completed' are never redelivered and the
+        // user's message silently vanishes. Keep them 'processing' and ack
+        // on the next result event (turn boundary). Crash before result →
+        // host sweep / clearStaleProcessingAcks resets them to pending →
+        // redelivery (at-least-once, matching the initial-batch contract).
+        pushedFollowUpIds.push(...keptIds);
       } catch (err) {
         // Without this catch the rejection escapes the void IIFE and Node
         // terminates the container on unhandled-rejection. The initial-batch
@@ -501,6 +513,12 @@ export async function processQuery(
         // (send_message) mid-turn, or the message may not need a response
         // at all — either way the turn is finished.
         markCompleted(initialBatchIds);
+        // EYEJOKER carry (turn-loss fix): ack pushed follow-ups at the same
+        // turn boundary — they were part of the turn that just completed.
+        if (pushedFollowUpIds.length > 0) {
+          markCompleted(pushedFollowUpIds);
+          pushedFollowUpIds.length = 0;
+        }
         if (event.text) {
           const { sent, hasUnwrapped, taskBlocks } = dispatchResultText(event.text, routing);
           const willRetryTaskBlocks = shouldNudgeTaskBlocks(routing.taskRun, taskBlocks, taskBlockNudged);
@@ -601,6 +619,22 @@ function handleEvent(event: ProviderEvent, _routing: RoutingContext): void {
       break;
     case 'progress':
       log(`Progress: ${event.message}`);
+      break;
+    case 'notice':
+      // EYEJOKER carry (model visibility): user-facing one-liner (e.g. a
+      // mid-turn model fallback). Deliver immediately as its own message —
+      // the progress message gets deleted on final delivery, so this is the
+      // only durable trace the user sees.
+      log(`Notice: ${event.text}`);
+      writeMessageOut({
+        id: generateId(),
+        in_reply_to: _routing.inReplyTo,
+        kind: 'chat',
+        platform_id: _routing.platformId,
+        channel_type: _routing.channelType,
+        thread_id: _routing.threadId,
+        content: JSON.stringify({ text: event.text }),
+      });
       break;
   }
 }

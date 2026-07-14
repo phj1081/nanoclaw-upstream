@@ -288,6 +288,22 @@ export function getActivityTail(outDb: Database.Database, limit: number): Activi
   }
 }
 
+/**
+ * EYEJOKER carry v3 (model visibility): the model the main agent is currently
+ * running on, with an optional transition note ("fable-5 → sonnet-4-5").
+ * Null when the table is missing (older container image) or unset.
+ */
+export function getModelState(outDb: Database.Database): { model: string; note: string | null } | null {
+  try {
+    const row = outDb.prepare(`SELECT model, note FROM model_state WHERE id = 1`).get() as
+      | { model: string; note: string | null }
+      | undefined;
+    return row ?? null;
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // messages_out (read-only from host)
 // ---------------------------------------------------------------------------

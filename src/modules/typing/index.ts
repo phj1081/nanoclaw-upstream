@@ -23,6 +23,7 @@ import { heartbeatPath, openOutboundDb } from '../../session-manager.js';
 import {
   getActivityTail,
   getContainerState,
+  getModelState,
   getProcessingClaims,
   getToolLogTail,
   type ActivityRow,
@@ -212,7 +213,19 @@ function toolLabelKo(tool: string | null | undefined): string {
     Task: '서브에이전트',
     Agent: '서브에이전트',
   };
-  return KO[tool] ?? (tool.startsWith('mcp__') ? 'MCP 도구' : tool);
+  if (KO[tool]) return KO[tool];
+  // MCP tools are named mcp__<server>__<tool> — show the server here and let
+  // the caller render the tool name as the detail.
+  if (tool.startsWith('mcp__')) {
+    const server = tool.split('__')[1];
+    return server ? `MCP ${server}` : 'MCP 도구';
+  }
+  return tool;
+}
+
+/** "claude-fable-5" → "fable-5", "claude-sonnet-4-5-20250929" → "sonnet-4-5". */
+function shortModelLabel(model: string): string {
+  return model.replace(/^claude-/, '').replace(/-\d{8}$/, '');
 }
 
 /** Old-EJClaw formatElapsedKorean, at ~5s granularity below the minute. */
@@ -238,10 +251,10 @@ function formatElapsedKorean(ms: number): string {
 function progressBody(entry: TypingTarget, sessionId: string): string {
   const elapsed = formatElapsedKorean(Date.now() - entry.startedAt);
   const inFlight = toolInFlight(entry.agentGroupId, sessionId);
-  const header = `⏳ **작업 중** — ${elapsed}`;
 
   let rows: ActivityRow[] = [];
   let legacyTools: ReturnType<typeof getToolLogTail> = [];
+  let modelState: { model: string; note: string | null } | null = null;
   try {
     const outDb = openOutboundDb(entry.agentGroupId, sessionId);
     try {
@@ -251,6 +264,7 @@ function progressBody(entry: TypingTarget, sessionId: string): string {
         // Older container image without activity_log — fall back to tool_log.
         legacyTools = getToolLogTail(outDb, 8).filter((r) => Date.parse(r.started_at) >= since);
       }
+      modelState = getModelState(outDb);
     } finally {
       outDb.close();
     }
@@ -258,26 +272,36 @@ function progressBody(entry: TypingTarget, sessionId: string): string {
     // No DB yet — header only.
   }
 
+  // Header carries the main agent's current model; a ⚡ prefix flags that a
+  // fallback transition happened (the transition itself also shows in the
+  // activity tree as a ⚠️ row).
+  const modelSuffix = modelState ? ` · ${modelState.note ? '⚡' : ''}${shortModelLabel(modelState.model)}` : '';
+  const header = `⏳ **작업 중** — ${elapsed}${modelSuffix}`;
+
   const fmt = (r: { kind?: string; tool: string | null; detail: string | null }): string => {
     if (r.kind === 'text') return `💬 ${r.detail ?? ''}`;
+    if (r.kind === 'model_change') return `⚠️ 모델 전환 ${r.detail ?? ''}`;
     const label = toolLabelKo(r.tool);
     return r.detail ? `${label} \`${r.detail}\`` : label;
   };
 
   // ── Subagent tracks (old SubagentTrack map) ──
-  const subagents = new Map<string, { label: string; done: boolean; last: string | null }>();
+  const subagents = new Map<string, { label: string; done: boolean; last: string | null; model: string | null }>();
   const mainRows: ActivityRow[] = [];
   for (const r of rows) {
     if (r.kind === 'agent_start') {
-      subagents.set(r.agent_id, { label: r.detail || '작업 중...', done: false, last: null });
+      subagents.set(r.agent_id, { label: r.detail || '작업 중...', done: false, last: null, model: null });
     } else if (r.kind === 'agent_done') {
       const t = subagents.get(r.agent_id);
       if (t) {
         t.done = true;
         t.last = null;
       }
+    } else if (r.kind === 'agent_model') {
+      const t = subagents.get(r.agent_id);
+      if (t) t.model = r.detail;
     } else if (r.agent_id !== 'main') {
-      const t = subagents.get(r.agent_id) ?? { label: '작업 중...', done: false, last: null };
+      const t = subagents.get(r.agent_id) ?? { label: '작업 중...', done: false, last: null, model: null };
       t.last = fmt(r);
       subagents.set(r.agent_id, t);
     } else {
@@ -285,11 +309,18 @@ function progressBody(entry: TypingTarget, sessionId: string): string {
     }
   }
 
+  // Subagent model tag: only shown when it differs from the main model —
+  // inherit (the default) is noise.
+  const mainShort = modelState ? shortModelLabel(modelState.model) : null;
+  const trackLabel = (t: { label: string; model: string | null }): string =>
+    t.model && t.model !== mainShort ? `${t.label} (${t.model})` : t.label;
+
   if (subagents.size > 1) {
     const lines = [header];
     for (const [, t] of subagents) {
       const icon = t.done ? '✅' : '🔄';
-      lines.push(t.last && !t.done ? `${icon} ${t.label} · ${t.last}` : `${icon} ${t.label}`);
+      const label = trackLabel(t);
+      lines.push(t.last && !t.done ? `${icon} ${label} · ${t.last}` : `${icon} ${label}`);
     }
     return lines.join('\n');
   }
@@ -299,7 +330,8 @@ function progressBody(entry: TypingTarget, sessionId: string): string {
     rows.length > 0 ? mainRows : legacyTools;
   if (subagents.size === 1) {
     const [, t] = [...subagents.entries()][0];
-    treeSource.push({ kind: 'tool', tool: 'Task', detail: t.done ? `${t.label} ✅` : t.label });
+    const label = trackLabel(t);
+    treeSource.push({ kind: 'tool', tool: 'Task', detail: t.done ? `${label} ✅` : label });
   }
   const recent = treeSource.slice(-4);
   const lines = [header];

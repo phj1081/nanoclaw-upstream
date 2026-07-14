@@ -135,6 +135,12 @@ export type ProviderEvent =
   | { type: 'error'; message: string; retryable: boolean; classification?: string }
   | { type: 'progress'; message: string }
   /**
+   * EYEJOKER carry (model visibility): a short user-facing notice the
+   * poll-loop delivers to the channel as its own message (e.g. a mid-turn
+   * model fallback alert). Display-only — no effect on turn lifecycle.
+   */
+  | { type: 'notice'; text: string }
+  /**
    * Liveness signal. Providers MUST yield this on every underlying SDK
    * event (tool call, thinking, partial message, anything) so the
    * poll-loop's idle timer stays honest during long tool runs.
